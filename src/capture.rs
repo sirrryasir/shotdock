@@ -22,30 +22,87 @@ pub enum CaptureMode {
 }
 
 pub struct ScreenFreeze {
-    child: Option<std::process::Child>,
+    children: Vec<std::process::Child>,
+    snapshot: PathBuf,
 }
 
 impl ScreenFreeze {
+    /// Freeze the screen by grabbing it once with grim and showing that image
+    /// as a fullscreen overlay per monitor. This deliberately avoids
+    /// `hyprpicker -r -z`: on Hyprland 0.56.2 + mesa 26.2.5 (iris) its
+    /// screencopy path segfaults the compositor (CScreenshareFrame::copyShm
+    /// -> CGLFramebuffer::readPixels) and kills the whole session.
     pub fn new() -> Option<Self> {
-        let child = Command::new("hyprpicker")
-            .args(["-r", "-z"])
+        let snapshot = std::env::temp_dir().join(format!(
+            "shotdock-freeze-{}.png",
+            std::process::id()
+        ));
+
+        let grim = Command::new("grim")
+            .args(["-t", "1", snapshot.to_str()?])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .status()
             .ok()?;
-        thread::sleep(Duration::from_millis(150));
-        Some(Self { child: Some(child) })
+        if !grim.success() {
+            return None;
+        }
+
+        let exe = std::env::current_exe().ok()?;
+        let monitors = active_monitor_names();
+
+        let mut children = Vec::new();
+        for mon in monitors {
+            let child = Command::new(&exe)
+                .arg("--freeze-overlay")
+                .arg(&snapshot)
+                .env("SHOTDOCK_FREEZE_MON", &mon)
+                .stdin(Stdio::null())
+            .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok();
+            if let Some(child) = child {
+                children.push(child);
+            }
+        }
+
+        if children.is_empty() {
+            let _ = std::fs::remove_file(&snapshot);
+            return None;
+        }
+
+        thread::sleep(Duration::from_millis(350));
+        Some(Self { children, snapshot })
     }
 }
 
 impl Drop for ScreenFreeze {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        for child in self.children.drain(..) {
+            let mut child = child;
             let _ = child.kill();
             let _ = child.wait();
         }
+        let _ = std::fs::remove_file(&self.snapshot);
     }
+}
+
+fn active_monitor_names() -> Vec<String> {
+    if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output()
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(list) = json.as_array()
+    {
+        let names: Vec<String> = list
+            .iter()
+            .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
+            .collect();
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    vec![String::new()]
 }
 
 pub fn execute_capture(mode: CaptureMode, freeze: bool, config: &Config) {

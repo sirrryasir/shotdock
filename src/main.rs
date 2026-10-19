@@ -125,6 +125,61 @@ fn handle_frame_command(args: &[String], config: &Config) {
     }
 }
 
+fn run_freeze_overlay(image_path: &str) {
+    let image_path = image_path.to_string();
+
+    let mon_name = std::env::var("SHOTDOCK_FREEZE_MON").ok();
+    let app_id = format!(
+        "org.yasir.shotdock.freeze{}",
+        mon_name
+            .as_deref()
+            .unwrap_or_default()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "")
+    );
+    let app = Application::builder().application_id(app_id).build();
+
+    app.connect_activate(move |app| {
+        let win = gtk4::ApplicationWindow::builder()
+            .application(app)
+            .title("shotdock-freeze")
+            .build();
+
+        use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+        win.init_layer_shell();
+        win.set_layer(Layer::Top);
+        win.set_namespace(Some("shotdock-freeze"));
+        win.set_keyboard_mode(KeyboardMode::None);
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            win.set_anchor(edge, true);
+        }
+        // Cover everything, ignoring exclusive zones (bars/docks)
+        win.set_exclusive_zone(-1);
+
+        if let Some(ref name) = mon_name {
+            use gtk4::gdk::prelude::MonitorExt;
+            let display = gtk4::gdk::Display::default().expect("no display");
+            let monitors = display.monitors();
+            for i in 0..monitors.n_items() {
+                if let Some(mon) = monitors.item(i).and_downcast::<gtk4::gdk::Monitor>()
+                    && mon.connector().as_deref() == Some(name.as_str())
+                {
+                    win.set_monitor(Some(&mon));
+                    break;
+                }
+            }
+        }
+
+        let picture = gtk4::Picture::for_filename(&image_path);
+        picture.set_hexpand(true);
+        picture.set_vexpand(true);
+        win.set_child(Some(&picture));
+        win.present();
+    });
+
+    app.run_with_args::<&str>(&[]);
+    std::process::exit(0);
+}
+
 fn main() {
     if env::var("GSK_RENDERER").is_err() {
         unsafe {
@@ -142,6 +197,12 @@ fn main() {
     if args.len() > 1 {
         let has_flag = |short: &str, long: &str| args.iter().any(|a| a == short || a == long);
         let freeze = has_flag("-z", "--freeze");
+
+        // Internal: fullscreen frozen-snapshot overlay spawned by ScreenFreeze
+        if args[1] == "--freeze-overlay" && args.len() > 2 {
+            run_freeze_overlay(&args[2]);
+            return;
+        }
 
         if has_flag("-e", "--edit") {
             config.open_in_editor = true;
