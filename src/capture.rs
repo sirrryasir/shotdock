@@ -24,6 +24,9 @@ pub enum CaptureMode {
 pub struct ScreenFreeze {
     children: Vec<std::process::Child>,
     snapshot: PathBuf,
+    // Logical layout origin and width, to map slurp's logical geometry onto snapshot pixels.
+    origin: (f64, f64),
+    logical_w: f64,
 }
 
 impl ScreenFreeze {
@@ -32,14 +35,17 @@ impl ScreenFreeze {
     /// `hyprpicker -r -z`: on Hyprland 0.56.2 + mesa 26.2.5 (iris) its
     /// screencopy path segfaults the compositor (CScreenshareFrame::copyShm
     /// -> CGLFramebuffer::readPixels) and kills the whole session.
-    pub fn new() -> Option<Self> {
-        let snapshot = std::env::temp_dir().join(format!(
-            "shotdock-freeze-{}.png",
-            std::process::id()
-        ));
+    pub fn new(cursor: bool) -> Option<Self> {
+        let snapshot =
+            std::env::temp_dir().join(format!("shotdock-freeze-{}.png", std::process::id()));
 
-        let grim = Command::new("grim")
-            .args(["-t", "1", snapshot.to_str()?])
+        let mut grim = Command::new("grim");
+        grim.args(["-l", "1"]);
+        if cursor {
+            grim.arg("-c");
+        }
+        let grim = grim
+            .arg(snapshot.to_str()?)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -59,7 +65,7 @@ impl ScreenFreeze {
                 .arg(&snapshot)
                 .env("SHOTDOCK_FREEZE_MON", &mon)
                 .stdin(Stdio::null())
-            .stdout(Stdio::null())
+                .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .ok();
@@ -74,8 +80,57 @@ impl ScreenFreeze {
         }
 
         thread::sleep(Duration::from_millis(350));
-        Some(Self { children, snapshot })
+        let (origin, logical_w) = layout_bounds();
+        Some(Self {
+            children,
+            snapshot,
+            origin,
+            logical_w,
+        })
     }
+
+    /// The selected region cut out of the frozen snapshot, as PNG bytes: the shot is exactly what was
+    /// frozen, never a fresh grab of a screen that has since started closing or fading.
+    pub fn crop(&self, geom: &str) -> Option<Vec<u8>> {
+        let pix = gtk4::gdk_pixbuf::Pixbuf::from_file(&self.snapshot).ok()?;
+        let (pos, size) = geom.split_once(' ')?;
+        let (x, y) = pos.split_once(',')?;
+        let (w, h) = size.split_once('x')?;
+        let k = pix.width() as f64 / self.logical_w;
+        let px = |v: f64| (v * k).round() as i32;
+        let x0 = px(x.parse::<f64>().ok()? - self.origin.0).clamp(0, pix.width() - 1);
+        let y0 = px(y.parse::<f64>().ok()? - self.origin.1).clamp(0, pix.height() - 1);
+        let w = px(w.parse().ok()?).min(pix.width() - x0);
+        let h = px(h.parse().ok()?).min(pix.height() - y0);
+        if w < 1 || h < 1 {
+            return None;
+        }
+        pix.new_subpixbuf(x0, y0, w, h)
+            .save_to_bufferv("png", &[])
+            .ok()
+    }
+}
+
+// shortcut: assumes unrotated monitors and one scale across the layout (grim composites at the max scale);
+// rotated or mixed-scale setups would need per-output crops.
+fn layout_bounds() -> ((f64, f64), f64) {
+    let mut min = (f64::MAX, f64::MAX);
+    let mut max_x = f64::MIN;
+    if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output()
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(list) = json.as_array()
+    {
+        for m in list {
+            let g = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let scale = if g("scale") > 0.0 { g("scale") } else { 1.0 };
+            min = (min.0.min(g("x")), min.1.min(g("y")));
+            max_x = max_x.max(g("x") + g("width") / scale);
+        }
+    }
+    if max_x <= min.0 {
+        return ((0.0, 0.0), 1.0);
+    }
+    (min, max_x - min.0)
 }
 
 impl Drop for ScreenFreeze {
@@ -175,7 +230,7 @@ fn capture_fullscreen(config: &Config) {
 
 fn capture_active_window(freeze: bool, config: &Config) {
     let _freeze_guard = if freeze || config.freeze {
-        ScreenFreeze::new()
+        ScreenFreeze::new(config.show_cursor)
     } else {
         None
     };
@@ -210,26 +265,11 @@ fn capture_active_window(freeze: bool, config: &Config) {
         slurp_cmd.output().ok()
     };
 
-    drop(_freeze_guard);
-
-    if let Some(output) = slurp_out
-        && output.status.success()
+    let Some(geom) = picked_geometry(slurp_out) else {
+        return;
+    };
     {
-        let geom = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if geom.is_empty() {
-            return;
-        }
-
-        // Guard against accidental tiny clicks (e.g. 1x1 pixel)
-        if let Some((_, size)) = geom.split_once(' ')
-            && let Some((w_s, h_s)) = size.split_once('x')
-            && let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
-            && (w < 10 || h < 10)
-        {
-            return;
-        }
-
-        let mut args = vec!["-g".to_string(), geom];
+        let mut args = vec!["-g".to_string(), geom.clone()];
         if config.show_cursor {
             args.push("-c".to_string());
         }
@@ -245,13 +285,43 @@ fn capture_active_window(freeze: bool, config: &Config) {
             frame_config.open_in_editor = false;
         }
 
+        if let Some(freeze) = _freeze_guard {
+            let shot = freeze.crop(&geom);
+            drop(freeze); // the overlay goes only after the crop
+            match shot {
+                Some(raw) => finish_capture(raw, &frame_config, apply_shadow, add_titlebar),
+                None => capture_failed(),
+            }
+            return;
+        }
         run_grim_pipeline(&args, &frame_config, apply_shadow, add_titlebar);
     }
 }
 
+/// slurp's geometry, or None when it was cancelled, empty, or an accidental tiny click (under 10 px).
+fn picked_geometry(slurp_out: Option<std::process::Output>) -> Option<String> {
+    let output = slurp_out.filter(|o| o.status.success())?;
+    let geom = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let (_, size) = geom.split_once(' ')?;
+    let (w, h) = size.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    (w >= 10 && h >= 10).then_some(geom)
+}
+
+fn capture_failed() {
+    let _ = Command::new("notify-send")
+        .args([
+            "-a",
+            "shotdock",
+            "Capture Failed",
+            "Could not take screenshot.",
+        ])
+        .spawn();
+}
+
 fn capture_area(freeze: bool, config: &Config) {
     let _freeze_guard = if freeze || config.freeze {
-        ScreenFreeze::new()
+        ScreenFreeze::new(config.show_cursor)
     } else {
         None
     };
@@ -286,34 +356,26 @@ fn capture_area(freeze: bool, config: &Config) {
         slurp_cmd.output().ok()
     };
 
-    drop(_freeze_guard);
-
-    if let Some(output) = slurp_out
-        && output.status.success()
-    {
-        let geom = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if geom.is_empty() {
-            return;
+    let Some(geom) = picked_geometry(slurp_out) else {
+        return;
+    };
+    let apply_shadow = config.window_shadow;
+    let add_titlebar = config.macos_titlebar;
+    if let Some(freeze) = _freeze_guard {
+        let shot = freeze.crop(&geom);
+        drop(freeze); // the overlay goes only after the crop, so nothing on screen moves first
+        match shot {
+            Some(raw) => finish_capture(raw, config, apply_shadow, add_titlebar),
+            None => capture_failed(),
         }
-
-        // Guard against accidental tiny clicks (e.g. 1x1 pixel)
-        if let Some((_, size)) = geom.split_once(' ')
-            && let Some((w_s, h_s)) = size.split_once('x')
-            && let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
-            && (w < 10 || h < 10)
-        {
-            return;
-        }
-
-        let mut args = vec!["-g".to_string(), geom];
-        if config.show_cursor {
-            args.push("-c".to_string());
-        }
-
-        let apply_shadow = config.window_shadow;
-        let add_titlebar = config.macos_titlebar;
-        run_grim_pipeline(&args, config, apply_shadow, add_titlebar);
+        return;
     }
+
+    let mut args = vec!["-g".to_string(), geom];
+    if config.show_cursor {
+        args.push("-c".to_string());
+    }
+    run_grim_pipeline(&args, config, apply_shadow, add_titlebar);
 }
 
 fn capture_ocr(config: &Config) {
@@ -430,21 +492,16 @@ fn run_grim_pipeline(
     }
     cmd.arg("-");
 
-    let raw_output = match cmd.output() {
-        Ok(out) if out.status.success() => out.stdout,
-        _ => {
-            let _ = Command::new("notify-send")
-                .args([
-                    "-a",
-                    "shotdock",
-                    "Capture Failed",
-                    "Could not take screenshot.",
-                ])
-                .spawn();
-            return;
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            finish_capture(out.stdout, config, apply_shadow, add_titlebar)
         }
-    };
+        _ => capture_failed(),
+    }
+}
 
+/// Decorate, save, copy and open (or announce) a captured PNG.
+fn finish_capture(raw_output: Vec<u8>, config: &Config, apply_shadow: bool, add_titlebar: bool) {
     let output = if apply_shadow {
         image::apply_macos_decorations(&raw_output, add_titlebar, config.canvas_theme)
     } else {
@@ -904,4 +961,50 @@ pub fn frame_existing_image(
         .spawn();
 
     Ok(target_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtk4::gdk_pixbuf::{Colorspace, Pixbuf, prelude::*};
+
+    #[test]
+    fn picked_geometry_drops_cancel_and_tiny_clicks() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, s: &str| {
+            Some(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: s.into(),
+                stderr: vec![],
+            })
+        };
+        assert_eq!(
+            picked_geometry(out(0, "10,20 300x200\n")),
+            Some("10,20 300x200".into())
+        );
+        assert_eq!(picked_geometry(out(0, "10,20 3x200")), None);
+        assert_eq!(picked_geometry(out(1, "10,20 300x200")), None);
+    }
+
+    #[test]
+    fn crop_cuts_the_frozen_snapshot_at_layout_scale() {
+        // A 400x200 snapshot of a 200x100 logical layout (scale 2), origin at (-50, 0).
+        let path = std::env::temp_dir().join(format!("shotdock-test-{}.png", std::process::id()));
+        let pix = Pixbuf::new(Colorspace::Rgb, false, 8, 400, 200).unwrap();
+        pix.fill(0x112233ff);
+        pix.savev(&path, "png", &[]).unwrap();
+        let f = ScreenFreeze {
+            children: vec![],
+            snapshot: path,
+            origin: (-50.0, 0.0),
+            logical_w: 200.0,
+        };
+        let png = f.crop("0,10 30x20").unwrap();
+        let out = gtk4::gdk_pixbuf::PixbufLoader::new();
+        out.write(&png).unwrap();
+        out.close().unwrap();
+        let p = out.pixbuf().unwrap();
+        assert_eq!((p.width(), p.height()), (60, 40));
+        assert!(f.crop("0,10 30x0").is_none());
+    }
 }
