@@ -3,9 +3,10 @@ use crate::config::Config;
 use crate::image;
 use crate::runtime;
 use chrono::Local;
+use gtk4::gdk_pixbuf::Pixbuf;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -92,23 +93,34 @@ impl ScreenFreeze {
     /// The selected region cut out of the frozen snapshot, as PNG bytes: the shot is exactly what was
     /// frozen, never a fresh grab of a screen that has since started closing or fading.
     pub fn crop(&self, geom: &str) -> Option<Vec<u8>> {
-        let pix = gtk4::gdk_pixbuf::Pixbuf::from_file(&self.snapshot).ok()?;
-        let (pos, size) = geom.split_once(' ')?;
-        let (x, y) = pos.split_once(',')?;
-        let (w, h) = size.split_once('x')?;
-        let k = pix.width() as f64 / self.logical_w;
-        let px = |v: f64| (v * k).round() as i32;
-        let x0 = px(x.parse::<f64>().ok()? - self.origin.0).clamp(0, pix.width() - 1);
-        let y0 = px(y.parse::<f64>().ok()? - self.origin.1).clamp(0, pix.height() - 1);
-        let w = px(w.parse().ok()?).min(pix.width() - x0);
-        let h = px(h.parse().ok()?).min(pix.height() - y0);
-        if w < 1 || h < 1 {
-            return None;
-        }
-        pix.new_subpixbuf(x0, y0, w, h)
+        cut(&self.snapshot, self.origin, self.logical_w, geom)?
             .save_to_bufferv("png", &[])
             .ok()
     }
+}
+
+/// One monitor's part of the snapshot, so its overlay shows that screen and not the whole layout.
+pub fn monitor_view(snapshot: &Path, geom: &str) -> Option<Pixbuf> {
+    let (origin, logical_w) = layout_bounds();
+    cut(snapshot, origin, logical_w, geom)
+}
+
+/// Cut a logical "x,y wxh" region out of the snapshot's pixels.
+fn cut(snapshot: &Path, origin: (f64, f64), logical_w: f64, geom: &str) -> Option<Pixbuf> {
+    let pix = Pixbuf::from_file(snapshot).ok()?;
+    let (pos, size) = geom.split_once(' ')?;
+    let (x, y) = pos.split_once(',')?;
+    let (w, h) = size.split_once('x')?;
+    let k = pix.width() as f64 / logical_w;
+    let px = |v: f64| (v * k).round() as i32;
+    let x0 = px(x.parse::<f64>().ok()? - origin.0).clamp(0, pix.width() - 1);
+    let y0 = px(y.parse::<f64>().ok()? - origin.1).clamp(0, pix.height() - 1);
+    let w = px(w.parse().ok()?).min(pix.width() - x0);
+    let h = px(h.parse().ok()?).min(pix.height() - y0);
+    if w < 1 || h < 1 {
+        return None;
+    }
+    Some(pix.new_subpixbuf(x0, y0, w, h))
 }
 
 // shortcut: assumes unrotated monitors and one scale across the layout (grim composites at the max scale);

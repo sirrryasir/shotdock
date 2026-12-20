@@ -155,6 +155,7 @@ fn run_freeze_overlay(image_path: &str) {
         // Cover everything, ignoring exclusive zones (bars/docks)
         win.set_exclusive_zone(-1);
 
+        let mut view = None;
         if let Some(ref name) = mon_name {
             use gtk4::gdk::prelude::MonitorExt;
             let display = gtk4::gdk::Display::default().expect("no display");
@@ -164,12 +165,18 @@ fn run_freeze_overlay(image_path: &str) {
                     && mon.connector().as_deref() == Some(name.as_str())
                 {
                     win.set_monitor(Some(&mon));
+                    let g = mon.geometry();
+                    let geom = format!("{},{} {}x{}", g.x(), g.y(), g.width(), g.height());
+                    view = capture::monitor_view(image_path.as_ref(), &geom);
                     break;
                 }
             }
         }
 
-        let picture = gtk4::Picture::for_filename(&image_path);
+        let picture = match view {
+            Some(pix) => gtk4::Picture::for_paintable(&gtk4::gdk::Texture::for_pixbuf(&pix)),
+            None => gtk4::Picture::for_filename(&image_path),
+        };
         picture.set_hexpand(true);
         picture.set_vexpand(true);
         win.set_child(Some(&picture));
